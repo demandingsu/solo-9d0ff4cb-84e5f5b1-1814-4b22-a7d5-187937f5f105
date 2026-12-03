@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>台词场控台</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #0b0f1a; color: #e8edf7;
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      min-height: 100vh; padding: 26px; }
+    h1 { font-size: 24px; margin-bottom: 18px; letter-spacing: 2px; }
+    .layout { display: grid; grid-template-columns: 1.15fr 1fr; gap: 22px; max-width: 1280px; }
+    .card { background: #121a2c; border: 1px solid #22304d; border-radius: 12px; padding: 20px; }
+    .card h2 { font-size: 16px; margin-bottom: 12px; color: #9fc0ff; font-weight: 600; }
+    textarea { width: 100%; height: 170px; resize: vertical; background: #0b1220;
+      color: #e8edf7; border: 1px solid #2a3a5e; border-radius: 8px; padding: 12px;
+      font-size: 15px; line-height: 1.6; font-family: inherit; }
+    button { border: none; border-radius: 8px; padding: 10px 20px; font-size: 15px;
+      font-weight: 600; cursor: pointer; font-family: inherit; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .primary { background: #2f7bff; color: #fff; }
+    .primary:hover:not(:disabled) { background: #1f66e0; }
+    .ghost { background: #22304d; color: #cdd8ee; }
+    .ghost:hover:not(:disabled) { background: #2c3e63; }
+    .warn { background: #b54708; color: #fff; }
+    .warn:hover:not(:disabled) { background: #9a3c07; }
+    .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+    .current { font-size: 26px; font-weight: 700; padding: 18px; border-radius: 10px;
+      background: #0b1220; border: 1px solid #2a3a5e; min-height: 84px; line-height: 1.5; }
+    .current.empty { color: #5a6c92; font-size: 17px; font-weight: 400; }
+    .pos { color: #8ea2c4; font-size: 14px; margin-top: 8px; }
+    .block { margin-top: 10px; font-size: 14px; color: #ffb56b; min-height: 20px; }
+    .screen { border: 1px solid #22304d; border-radius: 10px; padding: 14px 16px;
+      margin-bottom: 12px; background: #0e1626; }
+    .screen .head { display: flex; justify-content: space-between; align-items: center; }
+    .screen .sname { font-size: 17px; font-weight: 700; }
+    .pill { font-size: 13px; padding: 3px 12px; border-radius: 999px; }
+    .pill.synced { background: #10381f; color: #5be39a; }
+    .pill.waiting { background: #3a2a08; color: #ffcf6b; }
+    .pill.catching_up { background: #102c4a; color: #7cc1ff; }
+    .pill.offline { background: #3a131c; color: #ff8fa3; }
+    .pill.disabled { background: #262d3d; color: #98a3b8; }
+    .screen .detail { font-size: 13px; color: #8ea2c4; margin-top: 8px; line-height: 1.7; }
+    .screen .acts { margin-top: 10px; display: flex; gap: 8px; }
+    .screen .acts button { padding: 7px 14px; font-size: 13px; }
+    .log { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px;
+      color: #9fb3d6; max-height: 240px; overflow-y: auto; line-height: 1.8; }
+    .log .t { color: #5d7299; margin-right: 8px; }
+    .hint { font-size: 13px; color: #6b7da0; margin-top: 6px; line-height: 1.6; }
+    a { color: #7cb3ff; }
+  </style>
+</head>
+<body>
+  <h1>🎬 台词场控台</h1>
+  <div class="layout">
+    <div>
+      <div class="card">
+        <h2>① 台词（一行一句）</h2>
+        <textarea id="linesInput" placeholder="第一句台词&#10;第二句台词&#10;第三句台词"></textarea>
+        <div class="row">
+          <button class="primary" id="loadBtn">加载台词</button>
+          <a href="/screen/main" target="_blank">打开主屏 ↗</a>
+          <a href="/screen/sub" target="_blank">打开副屏 ↗</a>
+        </div>
+        <div class="hint">两台显示页建议各在一块屏幕的浏览器中打开；掉线后浏览器会自动重连。</div>
+      </div>
+
+      <div class="card" style="margin-top:22px;">
+        <h2>② 演出控制</h2>
+        <div class="current empty" id="currentLine">尚未开始</div>
+        <div class="pos" id="posInfo"></div>
+        <div class="row">
+          <button class="primary" id="nextBtn" style="font-size:17px;padding:13px 34px;">下一句 →</button>
+        </div>
+        <div class="block" id="blockReason"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>③ 屏幕确认状态</h2>
+        <div id="screens"></div>
+      </div>
+      <div class="card" style="margin-top:22px;">
+        <h2>④ 事件日志</h2>
+        <div class="log" id="log"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STATUS_TEXT = {
+      synced: "已确认当前句",
+      waiting: "等待确认",
+      catching_up: "复接中，等待追上确认",
+      offline: "离线",
+      disabled: "已停用",
+    };
+
+    async function api(path, body) {
+      const resp = await fetch(path, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body || {}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        alert(data.error || "操作失败");
+        throw new Error(data.error || "request failed");
+      }
+      return data;
+    }
+
+    function renderScreens(screens) {
+      const box = document.getElementById("screens");
+      const labels = {main: "主屏", sub: "副屏"};
+      box.innerHTML = "";
+      for (const s of screens) {
+        const div = document.createElement("div");
+        div.className = "screen";
+        const connShort = s.conn ? s.conn.slice(0, 8) : "—";
+        let acts = "";
+        if (s.name === "sub") {
+          if (s.status === "catching_up") {
+            acts = `<button class="warn" onclick="cancelReconnect('${s.conn}')">取消复接（停用副屏）</button>`;
+          } else if (s.enabled) {
+            acts = `<button class="ghost" onclick="disableSub()">停用副屏</button>`;
+          } else {
+            acts = `<button class="primary" onclick="enableSub()">重新启用副屏</button>`;
+          }
+        }
+        div.innerHTML = `
+          <div class="head">
+            <span class="sname">${labels[s.name]}</span>
+            <span class="pill ${s.status}">${STATUS_TEXT[s.status]}</span>
+          </div>
+          <div class="detail">
+            连接：${s.online ? "在线（" + connShort + "）" : "无连接"}<br>
+            已确认句：${s.acked_index === null ? "—" : "第 " + (s.acked_index + 1) + " 句"}
+            ${s.awaiting_catchup !== null ? "<br>待追上句：第 " + (s.awaiting_catchup + 1) + " 句" : ""}
+          </div>
+          <div class="acts">${acts}</div>`;
+        box.appendChild(div);
+      }
+    }
+
+    function render(state) {
+      const cur = document.getElementById("currentLine");
+      if (state.current) {
+        cur.classList.remove("empty");
+        cur.textContent = state.current;
+      } else {
+        cur.classList.add("empty");
+        cur.textContent = state.total ? "台词已加载，点击「下一句」开始" : "尚未加载台词";
+      }
+      document.getElementById("posInfo").textContent =
+        state.total ? `当前第 ${state.index + 1} / ${state.total} 句` : "";
+      const nextBtn = document.getElementById("nextBtn");
+      nextBtn.disabled = !state.can_next;
+      document.getElementById("blockReason").textContent =
+        state.can_next ? "" : (state.block_reason ? "⛔ " + state.block_reason : "");
+      renderScreens(state.screens);
+      const log = document.getElementById("log");
+      log.innerHTML = state.log.slice().reverse()
+        .map(l => `<div><span class="t">${l.time}</span>${l.message}</div>`).join("");
+    }
+
+    async function refresh() {
+      try {
+        const resp = await fetch("/api/state");
+        render(await resp.json());
+      } catch (err) { /* 轮询失败下一拍重试 */ }
+    }
+
+    document.getElementById("loadBtn").onclick = async () => {
+      const lines = document.getElementById("linesInput").value;
+      await api("/api/lines", {lines});
+      refresh();
+    };
+
+    document.getElementById("nextBtn").onclick = async () => {
+      // 每次翻页生成新令牌；同一令牌的重复请求在后端只生效一次
+      const token = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+      const btn = document.getElementById("nextBtn");
+      btn.disabled = true;
+      try {
+        await api("/api/advance", {token});
+      } finally {
+        refresh();
+      }
+    };
+
+    window.disableSub = () => api("/api/screen/sub/disable").then(refresh);
+    window.enableSub = () => api("/api/screen/sub/enable").then(refresh);
+    window.cancelReconnect = (conn) =>
+      api("/api/screen/sub/cancel-reconnect", {conn}).then(refresh);
+
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>

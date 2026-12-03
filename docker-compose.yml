@@ -1,0 +1,7 @@
+services:
+  stage-control:
+    build: .
+    container_name: stage-control
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

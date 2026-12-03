@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ title }}</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; background: #0b0f1a; color: #f2f5fa;
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+    .topbar { display: flex; justify-content: space-between; align-items: center;
+      padding: 14px 28px; background: #121a2c; border-bottom: 1px solid #22304d; }
+    .topbar .name { font-size: 22px; font-weight: 700; letter-spacing: 2px; }
+    .topbar .meta { font-size: 15px; color: #8ea2c4; display: flex; gap: 18px; align-items: center; }
+    .dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+      margin-right: 7px; vertical-align: middle; }
+    .dot.online { background: #3ddc84; box-shadow: 0 0 8px #3ddc84; }
+    .dot.offline { background: #ff5c5c; box-shadow: 0 0 8px #ff5c5c; }
+    .dot.disabled { background: #8a93a6; }
+    .stage { flex: 1; display: flex; align-items: center; justify-content: center;
+      padding: 40px 70px; text-align: center; }
+    #line { font-size: clamp(34px, 5.2vw, 84px); line-height: 1.5; font-weight: 600;
+      text-shadow: 0 2px 18px rgba(80,140,255,.25); }
+    #line.empty { color: #46567a; font-size: clamp(24px, 3vw, 44px); font-weight: 400; }
+    .footer { padding: 12px 28px; font-size: 14px; color: #6b7da0; text-align: center;
+      border-top: 1px solid #1c2740; min-height: 44px; }
+    .badge { display: inline-block; padding: 3px 12px; border-radius: 999px;
+      background: #1d2c4d; color: #9fc0ff; margin-left: 8px; }
+    .badge.warn { background: #4a2c12; color: #ffb56b; }
+    .badge.err { background: #4a1620; color: #ff8095; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="name">{{ title }}</div>
+    <div class="meta">
+      <span><span id="connDot" class="dot offline"></span><span id="connText">连接中…</span></span>
+      <span id="pos"></span>
+    </div>
+  </div>
+  <div class="stage"><div id="line" class="empty">等待场控开始…</div></div>
+  <div class="footer"><span id="status">正在建立连接</span></div>
+
+  <script>
+    const SCREEN = {{ name|tojson }};
+    let connId = null;
+    let shownIndex = null;      // 本机当前已渲染的句下标
+    let linesTotal = 0;
+
+    const lineEl = document.getElementById("line");
+    const connDot = document.getElementById("connDot");
+    const connText = document.getElementById("connText");
+    const posEl = document.getElementById("pos");
+    const statusEl = document.getElementById("status");
+
+    function setConn(kind, text) {
+      connDot.className = "dot " + kind;
+      connText.textContent = text;
+    }
+
+    async function report(index) {
+      if (connId === null) return;
+      try {
+        const resp = await fetch(`/api/screen/${SCREEN}/ack`, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({conn: connId, index}),
+        });
+        const data = await resp.json();
+        if (resp.ok) {
+          statusEl.innerHTML = data.catching_up
+            ? `已确认追上第 ${index + 1} 句，恢复双屏同步<span class="badge">复接成功</span>`
+            : `已显示第 ${index + 1} 句并回报场控<span class="badge">已确认</span>`;
+        } else {
+          statusEl.innerHTML = `回报被拒：${data.error || "未知原因"}<span class="badge err">不计入</span>`;
+        }
+      } catch (err) {
+        statusEl.innerHTML = `回报失败：${err}<span class="badge warn">将随重连恢复</span>`;
+      }
+    }
+
+    function renderLine(index, text) {
+      shownIndex = index;
+      lineEl.classList.remove("empty");
+      lineEl.textContent = text;
+      posEl.textContent = linesTotal ? `第 ${index + 1} / ${linesTotal} 句` : `第 ${index + 1} 句`;
+      report(index);  // 换句（或复接补播）后自动回报
+    }
+
+    function renderEmpty(msg) {
+      shownIndex = null;
+      lineEl.classList.add("empty");
+      lineEl.textContent = msg;
+      posEl.textContent = "";
+    }
+
+    function connect() {
+      setConn("offline", "连接中…");
+      const es = new EventSource(`/api/stream/${SCREEN}`);
+
+      es.addEventListener("hello", (e) => {
+        const d = JSON.parse(e.data);
+        connId = d.conn;
+        linesTotal = (d.lines || []).length;
+        if (!d.enabled) {
+          setConn("disabled", "已停用");
+        } else {
+          setConn("online", "已连接");
+        }
+        if (d.index >= 0 && d.lines[d.index] !== undefined) {
+          renderLine(d.index, d.lines[d.index]);
+        } else {
+          renderEmpty("等待场控开始…");
+          statusEl.textContent = "连接已建立，等待台词";
+        }
+      });
+
+      es.addEventListener("line", (e) => {
+        const d = JSON.parse(e.data);
+        linesTotal = Math.max(linesTotal, d.index + 1);
+        renderLine(d.index, d.text);
+      });
+
+      es.addEventListener("lines", (e) => {
+        const d = JSON.parse(e.data);
+        linesTotal = d.total;
+        renderEmpty("台词已更新，等待场控开始…");
+      });
+
+      es.addEventListener("disabled", () => {
+        setConn("disabled", "已停用");
+        renderEmpty("本屏已被场控停用");
+        statusEl.innerHTML = "已停用，等待场控重新启用<span class=\"badge warn\">单屏模式</span>";
+      });
+
+      es.onerror = () => {
+        setConn("offline", "连接中断，自动重连中…");
+        statusEl.innerHTML = "连接中断，浏览器自动重连中<span class=\"badge warn\">掉线</span>";
+        connId = null;  // 重连前作废本地连接 id，旧回报自然不会被接受
+      };
+    }
+
+    window.addEventListener("beforeunload", () => {
+      if (connId !== null && navigator.sendBeacon) {
+        const blob = new Blob([JSON.stringify({conn: connId})],
+          {type: "application/json"});
+        navigator.sendBeacon(`/api/screen/${SCREEN}/disconnect`, blob);
+      }
+    });
+
+    connect();
+  </script>
+</body>
+</html>
