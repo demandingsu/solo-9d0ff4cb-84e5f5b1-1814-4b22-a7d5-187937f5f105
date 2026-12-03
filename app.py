@@ -3,8 +3,20 @@
 - 场控页（/）：粘贴台词、翻页、查看两块屏的确认状态、停用/复接副屏。
 - 主屏（/screen/main）与副屏（/screen/sub）：SSE 长连接接收当前句，换句后自动回报。
 - 所有状态保存在单进程内存中，依赖线程锁保护；Docker 中以单 worker 运行。
+
+副屏慢读/卡网时的关键保证：
+- 每条 SSE 连接的待发字幕有固定上限（``MAX_PENDING_LINES``），满了新字幕顶掉
+  旧字幕，场控线程永远不会因为副屏不读取而阻塞，场控仍可停用副屏、继续操作；
+- 副屏停用期间不再给它排字幕，主屏照常单屏播放；
+- 副屏恢复读取时：仍停用就显示待机；已重新启用则只补播“当前句”，停用期间
+  的字幕一律跳过；副屏确认这次补播后才恢复双屏翻句；
+- 每次停用/启用/新连接都会推进该屏的连接世代 ``epoch``，回报必须带回当前
+  世代，停用前发出、晚到的回报即便句下标相同也一律拒绝；
+- 新页面顶替旧连接时，旧连接的邮箱（含积压）被立即释放，旧连接退出后
+  新页面照常播放与回报。
 """
 
+import json
 import queue
 import threading
 import uuid
@@ -12,7 +24,12 @@ from datetime import datetime
 
 from flask import Flask, jsonify, render_template, request, Response
 
+from mailbox import Mailbox
+
 app = Flask(__name__)
+
+# 单条 SSE 连接允许积压的字幕条数上限；超过后新字幕顶掉最旧字幕
+MAX_PENDING_LINES = 8
 
 # ---------------------------------------------------------------------------
 # 全局状态
@@ -31,7 +48,8 @@ _screens = {
     name: {
         "enabled": True,
         "conn": None,             # 当前有效连接 id，None 表示离线
-        "queue": None,            # SSE 推送队列
+        "mailbox": None,          # 当前连接的 SSE 邮箱（固定上限）
+        "epoch": 0,               # 连接世代：停用/启用/换连接时 +1
         "acked_index": None,      # 已确认显示的句下标
         "awaiting_catchup": None, # 复接后待确认追上的句下标
     }
@@ -50,16 +68,35 @@ def _log(message):
 
 
 def _push(screen_name, event):
-    """向某块屏的 SSE 队列推送事件。"""
+    """向某块屏当前连接的邮箱推送事件（调用方无需持锁，本函数自取锁）。
+
+    事件统一附带该屏当前连接世代 epoch，屏幕回报时原样带回，用于拒绝
+    停用前发出、晚到的回报。停用中的屏不再接收字幕。
+    """
     with _lock:
-        q = _screens[screen_name]["queue"]
-    if q is not None:
-        q.put(event)
+        sc = _screens[screen_name]
+        mb = sc["mailbox"]
+        if mb is None:
+            return False, False
+        event = dict(event)
+        event["epoch"] = sc["epoch"]
+        if event.get("type") == "line":
+            if not sc["enabled"]:
+                # 停用期间不给副屏排字幕，也就不会产生积压
+                return False, False
+            dropped = mb.put_line(event)
+            if dropped:
+                _log(f"{'主屏' if screen_name == 'main' else '副屏'}读取过慢，"
+                     f"已丢弃最旧待发字幕（上限 {MAX_PENDING_LINES} 条）")
+            return True, dropped
+        mb.put_control(event)
+        return True, False
 
 
 def _screen_payload(name, sc):
     """组装单块屏对外可见的状态。"""
     index = _state["index"]
+    mb = sc["mailbox"]
     if not sc["enabled"]:
         status = "disabled"          # 已停用
     elif sc["conn"] is None:
@@ -75,8 +112,11 @@ def _screen_payload(name, sc):
         "enabled": sc["enabled"],
         "online": sc["conn"] is not None,
         "conn": sc["conn"],
+        "epoch": sc["epoch"],
         "acked_index": sc["acked_index"],
         "awaiting_catchup": sc["awaiting_catchup"],
+        "pending_lines": mb.pending_lines() if mb is not None else 0,
+        "max_pending_lines": MAX_PENDING_LINES,
         "status": status,
     }
 
@@ -172,7 +212,8 @@ def api_advance():
     """翻到下一句。
 
     1. 所有启用的屏都确认当前句后才允许翻页；
-    2. 同一 token 的请求只生效一次（幂等），重复请求直接返回当前状态。
+    2. 同一 token 的请求只生效一次（幂等），重复请求直接返回当前状态；
+    3. 向慢连接推送时走固定上限邮箱，绝不阻塞本接口。
     """
     payload = request.get_json(silent=True) or {}
     token = payload.get("token")
@@ -241,8 +282,12 @@ def api_disable(name):
         if not sc["enabled"]:
             return jsonify({"ok": True, "note": "副屏本已停用"})
         sc["enabled"] = False
+        sc["epoch"] += 1  # 世代推进：停用前在途的回报全部作废
         sc["awaiting_catchup"] = None
         sc["acked_index"] = None
+        mb = sc["mailbox"]
+        if mb is not None:
+            mb.purge_lines()  # 停用期间不保留任何待发字幕
     _log("副屏已停用，进入单屏模式")
     _push(name, {"type": "disabled"})
     return jsonify({"ok": True})
@@ -250,7 +295,11 @@ def api_disable(name):
 
 @app.post("/api/screen/<name>/enable")
 def api_enable(name):
-    """重新启用副屏：若在线则进入复接确认，确认追上后才恢复双屏。"""
+    """重新启用副屏：若在线则补播当前句并等待复接确认，确认追上才恢复双屏。
+
+    停用期间产生的字幕不补发：当前连接邮箱里的待发字幕已在停用时清空、
+    停用期间也不会再入队，因此这里只补“当前句”。
+    """
     if name not in SCREEN_NAMES:
         return jsonify({"ok": False, "error": "未知屏幕"}), 404
     if name == "main":
@@ -260,6 +309,7 @@ def api_enable(name):
         if sc["enabled"]:
             return jsonify({"ok": True, "note": "副屏本已启用"})
         sc["enabled"] = True
+        sc["epoch"] += 1  # 新世代：停用期间晚到的旧世代回报一律不认
         sc["acked_index"] = None
         if sc["conn"] is not None and _state["index"] >= 0:
             # 连接已在线（含停用期间保持着的连接）：补推当前句并等待追上确认
@@ -291,12 +341,13 @@ def api_cancel_reconnect(name):
         if sc["awaiting_catchup"] is None:
             return jsonify({"ok": False, "error": "当前没有待确认的复接"}), 409
         sc["enabled"] = False
+        sc["epoch"] += 1
         sc["awaiting_catchup"] = None
         sc["acked_index"] = None
-        q = sc["queue"]
+        mb = sc["mailbox"]
     _log("副屏复接已取消，继续单屏播放")
-    if q is not None:
-        q.put({"type": "close"})
+    if mb is not None:
+        mb.close()  # 同时释放该连接积压
     return jsonify({"ok": True})
 
 
@@ -310,27 +361,29 @@ def api_stream(name):
         return Response("未知屏幕", status=404)
 
     conn = uuid.uuid4().hex
-    q = queue.Queue()
+    mb = Mailbox(MAX_PENDING_LINES)
 
     with _lock:
         sc = _screens[name]
-        old_q = sc["queue"]
+        old_mb = sc["mailbox"]
         sc["conn"] = conn
-        sc["queue"] = q
+        sc["mailbox"] = mb
+        sc["epoch"] += 1  # 新连接即新世代，旧连接在途回报全部作废
         sc["acked_index"] = None
-        # 已有正在播放的句子时，新连接（即便处于停用态）都先拿到当前句，
-        # 启用后由 enable 接口再补推并进入复接确认
+        # 已有正在播放的句子时，新连接先拿到当前句；停用态下只作展示，
+        # 不参与确认，真正的补播确认由 enable 接口发起
         sc["awaiting_catchup"] = _state["index"] if _state["index"] >= 0 else None
         hello = {
             "type": "hello",
             "conn": conn,
+            "epoch": sc["epoch"],
             "index": _state["index"],
             "lines": list(_state["lines"]),
             "enabled": sc["enabled"],
         }
-    if old_q is not None:
-        old_q.put({"type": "close"})  # 顶替旧连接
-    q.put(hello)
+    if old_mb is not None:
+        old_mb.close()  # 顶替旧连接：立即释放旧连接的全部积压
+    mb.put_nowait(hello)
     _log(f"{'主屏' if name == 'main' else '副屏'}已连接（{conn[:8]}）"
          + ("，进入复接确认" if hello["index"] >= 0 else ""))
 
@@ -338,20 +391,19 @@ def api_stream(name):
         try:
             while True:
                 try:
-                    event = q.get(timeout=5)
+                    event = mb.get(timeout=5)
                 except queue.Empty:
                     yield ": ping\n\n"  # 心跳：维持代理/浏览器连接，并及时暴露断连
                     continue
                 if event.get("type") == "close":
                     return
-                import json
                 yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
         finally:
             with _lock:
                 cur = _screens[name]
                 if cur["conn"] == conn:  # 旧连接的清理不影响新连接
                     cur["conn"] = None
-                    cur["queue"] = None
+                    cur["mailbox"] = None
                     cur["acked_index"] = None
                     cur["awaiting_catchup"] = None
             _log(f"{'主屏' if name == 'main' else '副屏'}连接断开（{conn[:8]}）")
@@ -367,19 +419,28 @@ def api_stream(name):
 def api_ack(name):
     """屏幕回报“已显示某句”。
 
-    仅当连接 id 与当前有效连接一致、且回报的句下标等于当前句时才计入；
-    旧连接或旧句的回报一律拒绝。
+    必须同时满足才计入，否则一律拒绝：
+    1. 回报带回的连接世代 epoch 与当前世代一致——停用/启用/换连接前发出、
+       晚到的回报即使句下标相同也不算（最先校验，与当前启用状态无关）；
+    2. 屏幕处于启用状态；
+    3. 连接 id 与当前有效连接一致（旧连接回报不算）；
+    4. 回报的句下标等于当前句（旧句回报不算）。
     """
     if name not in SCREEN_NAMES:
         return jsonify({"ok": False, "error": "未知屏幕"}), 404
     payload = request.get_json(silent=True) or {}
     conn = payload.get("conn")
+    epoch = payload.get("epoch")
     index = payload.get("index")
     if not isinstance(index, int):
         return jsonify({"ok": False, "error": "index 必须是整数"}), 400
 
     with _lock:
         sc = _screens[name]
+        # 世代最先校验：停用前发出、晚到的回报即使句下标相同也一律不认，
+        # 与屏幕当前是否已停用无关
+        if not isinstance(epoch, int) or epoch != sc["epoch"]:
+            return jsonify({"ok": False, "error": "回报来自旧的连接世代，不计入"}), 409
         if not sc["enabled"]:
             return jsonify({"ok": False, "error": "该屏幕已停用"}), 409
         if conn != sc["conn"] or sc["conn"] is None:
@@ -409,13 +470,13 @@ def api_disconnect(name):
         sc = _screens[name]
         if conn != sc["conn"]:
             return jsonify({"ok": True, "note": "旧连接，忽略"})
-        q = sc["queue"]
+        mb = sc["mailbox"]
         sc["conn"] = None
-        sc["queue"] = None
+        sc["mailbox"] = None
         sc["acked_index"] = None
         sc["awaiting_catchup"] = None
-    if q is not None:
-        q.put({"type": "close"})
+    if mb is not None:
+        mb.close()  # 释放该连接的全部积压
     _log(f"{'主屏' if name == 'main' else '副屏'}主动下线（{str(conn)[:8]}）")
     return jsonify({"ok": True})
 

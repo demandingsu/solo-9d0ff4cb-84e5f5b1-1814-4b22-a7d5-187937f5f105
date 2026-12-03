@@ -104,6 +104,21 @@ class SSEClient(threading.Thread):
             time.sleep(0.05)
         return False
 
+    def ack(self, index):
+        """以当前连接世代回报某句。"""
+        return http("POST", f"/api/screen/{self.name_}/ack",
+                    {"conn": self.hello()["conn"],
+                     "epoch": self.hello()["epoch"],
+                     "index": index})
+
+    def raw_ack(self, index, conn=None, epoch=None, expect=409):
+        """可篡改字段的回报，用于负向测试（默认期望 409 拒绝）。"""
+        h = self.hello()
+        return http("POST", f"/api/screen/{self.name_}/ack",
+                    {"conn": h["conn"] if conn is None else conn,
+                     "epoch": h["epoch"] if epoch is None else epoch,
+                     "index": index}, expect=expect)
+
 
 def wait_state(predicate, timeout=5):
     deadline = time.time() + timeout
@@ -149,8 +164,8 @@ def main():
     time.sleep(0.4)
     check("主屏收到第 1 句推送", main_scr.latest_line()["index"] == 0)
     check("副屏收到第 1 句推送", sub_scr.latest_line()["index"] == 0)
-    http("POST", "/api/screen/main/ack", {"conn": main_hello["conn"], "index": 0})
-    http("POST", "/api/screen/sub/ack", {"conn": sub_hello["conn"], "index": 0})
+    main_scr.ack(0)
+    sub_scr.ack(0)
     state = wait_state(lambda s: all(
         sc["status"] == "synced" for sc in s["screens"]))
     check("两块屏均 synced 且可翻页",
@@ -163,7 +178,7 @@ def main():
 
     print("⑥ 未全部确认时禁止翻页")
     http("POST", "/api/advance", {"token": "token-line-2"})
-    http("POST", "/api/screen/main/ack", {"conn": main_hello["conn"], "index": 1})
+    main_scr.ack(1)
     state = wait_state(lambda s: screen_state(s, "main")["status"] == "synced"
                        and screen_state(s, "sub")["status"] == "waiting")
     check("副屏 waiting 时主屏已 synced",
@@ -171,16 +186,14 @@ def main():
     check("场控看到未确认名单含副屏", state["unconfirmed"] == ["sub"])
     status, data = http("POST", "/api/advance", {"token": "token-line-3"}, expect=409)
     check("翻页被拒绝(409)", status == 409 and "未确认" in data["error"], str(data))
-    http("POST", "/api/screen/sub/ack", {"conn": sub_hello["conn"], "index": 1})
+    sub_scr.ack(1)
     state = wait_state(lambda s: s["can_next"])
     check("副屏确认后恢复可翻页", state["can_next"])
 
     print("⑦ 旧连接/旧句的回报不算")
-    status, data = http("POST", "/api/screen/sub/ack",
-                        {"conn": "deadbeef-old-conn", "index": 1}, expect=409)
+    status, data = main_scr.raw_ack(0, conn="deadbeef-old-conn", )
     check("旧连接回报被拒", status == 409 and "旧连接" in data["error"], str(data))
-    status, data = http("POST", "/api/screen/sub/ack",
-                        {"conn": sub_hello["conn"], "index": 0}, expect=409)
+    status, data = sub_scr.raw_ack(0)
     check("旧句回报被拒", status == 409 and "旧句" in data["error"], str(data))
 
     print("⑧ 副屏掉线 -> 停用 -> 主屏单屏继续播")
@@ -194,7 +207,7 @@ def main():
     check("副屏已停用", screen_state(state, "sub")["status"] == "disabled")
     status, data = http("POST", "/api/advance", {"token": "token-line-3b"})
     check("停用后主屏单屏翻页成功", status == 200 and data["index"] == 2, str(data))
-    http("POST", "/api/screen/main/ack", {"conn": main_hello["conn"], "index": 2})
+    main_scr.ack(2)
     state = wait_state(lambda s: s["can_next"])
     check("主屏确认后单屏模式可继续翻页", state["can_next"])
 
@@ -214,7 +227,7 @@ def main():
     check("复接未确认前双屏翻页被拦", state["can_next"] is False)
     status, data = http("POST", "/api/advance", {"token": "token-blocked"}, expect=409)
     check("拦截原因含副屏", "副屏" in data["error"], str(data))
-    http("POST", "/api/screen/sub/ack", {"conn": hello2["conn"], "index": 2})
+    sub2.ack(2)
     state = wait_state(lambda s: all(
         sc["status"] == "synced" for sc in s["screens"] if sc["enabled"]))
     check("确认追上后双屏均 synced",
@@ -243,7 +256,7 @@ def main():
     check("副屏回到停用状态", screen_state(state, "sub")["status"] == "disabled")
     status, data = http("POST", "/api/advance", {"token": "token-line-4"})
     check("取消后主屏继续单屏翻到第 4 句", status == 200 and data["index"] == 3, str(data))
-    http("POST", "/api/screen/main/ack", {"conn": main_hello["conn"], "index": 3})
+    main_scr.ack(3)
 
     print("⑪ 末句保护与主屏保护")
     state = wait_state(lambda s: s["can_next"] is False)
@@ -263,10 +276,12 @@ def main():
     hello5 = sub5.hello()
     check("旧 SSE 被顶替关闭", sub4.closed.wait(timeout=5))
     status, data = http("POST", "/api/screen/sub/ack",
-                        {"conn": hello4["conn"], "index": 3}, expect=409)
-    check("被顶替连接的回报被拒", status == 409 and "旧连接" in data["error"], str(data))
-    status, _ = http("POST", "/api/screen/sub/ack",
-                     {"conn": hello5["conn"], "index": 3})
+                        {"conn": hello4["conn"], "epoch": hello4["epoch"],
+                         "index": 3}, expect=409)
+    check("被顶替连接的回报被拒（旧世代/旧连接）",
+          status == 409 and ("旧连接" in data["error"] or "旧的连接世代" in data["error"]),
+          str(data))
+    status, _ = sub5.ack(3)
     check("新连接回报成功", status == 200)
 
     print("⑬ 硬掉线（不发下线通知）：服务端靠心跳识别离线")
@@ -279,14 +294,17 @@ def main():
         buf += sock.recv(4096)
     hello_line = [ln for ln in buf.decode(errors="replace").splitlines()
                   if ln.startswith("data:")][0]
-    hard_conn = json.loads(hello_line.split(":", 1)[1].strip())["conn"]
+    hard_hello = json.loads(hello_line.split(":", 1)[1].strip())
+    hard_conn = hard_hello["conn"]
+    hard_epoch = hard_hello["epoch"]
     sock.close()  # 不调用 disconnect，直接断
     state = wait_state(lambda s: not screen_state(s, "sub")["online"], timeout=15)
     check("无下线通知也能检测到副屏离线",
           not screen_state(state, "sub")["online"]
           and screen_state(state, "sub")["conn"] is None)
     status, data = http("POST", "/api/screen/sub/ack",
-                        {"conn": hard_conn, "index": 3}, expect=409)
+                        {"conn": hard_conn, "epoch": hard_epoch,
+                         "index": 3}, expect=409)
     check("硬掉线连接的回报被拒", status == 409 and "旧连接" in data["error"], str(data))
 
     main_scr.stop(); sub5.stop()

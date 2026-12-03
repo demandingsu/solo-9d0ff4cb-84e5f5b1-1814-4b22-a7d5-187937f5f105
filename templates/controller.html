@@ -136,9 +136,11 @@
             <span class="pill ${s.status}">${STATUS_TEXT[s.status]}</span>
           </div>
           <div class="detail">
-            连接：${s.online ? "在线（" + connShort + "）" : "无连接"}<br>
+            连接：${s.online ? "在线（" + connShort + "，世代 " + s.epoch + "）" : "无连接"}<br>
             已确认句：${s.acked_index === null ? "—" : "第 " + (s.acked_index + 1) + " 句"}
             ${s.awaiting_catchup !== null ? "<br>待追上句：第 " + (s.awaiting_catchup + 1) + " 句" : ""}
+            ${s.online ? "<br>待发字幕：" + s.pending_lines + " / " + s.max_pending_lines
+              + (s.pending_lines >= s.max_pending_lines ? "（已满，新字幕顶旧）" : "") : ""}
           </div>
           <div class="acts">${acts}</div>`;
         box.appendChild(div);

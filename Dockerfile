@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py ./
+COPY app.py mailbox.py ./
 COPY templates ./templates
 
 # gunicorn 会在 HOME 下建控制套接字目录；固定到可写的工作目录

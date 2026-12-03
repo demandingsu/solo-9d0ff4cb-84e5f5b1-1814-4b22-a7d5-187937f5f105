@@ -45,6 +45,8 @@
   <script>
     const SCREEN = {{ name|tojson }};
     let connId = null;
+    let epoch = null;         // 服务端连接世代，回报时原样带回
+    let enabled = true;       // 本屏是否被场控启用
     let shownIndex = null;      // 本机当前已渲染的句下标
     let linesTotal = 0;
 
@@ -59,13 +61,19 @@
       connText.textContent = text;
     }
 
+    function standby(text) {
+      setConn("disabled", "已停用");
+      renderEmpty(text);
+      statusEl.innerHTML = "已停用，等待场控重新启用<span class=\"badge warn\">单屏模式</span>";
+    }
+
     async function report(index) {
-      if (connId === null) return;
+      if (connId === null || epoch === null) return;
       try {
         const resp = await fetch(`/api/screen/${SCREEN}/ack`, {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({conn: connId, index}),
+          body: JSON.stringify({conn: connId, epoch, index}),
         });
         const data = await resp.json();
         if (resp.ok) {
@@ -102,12 +110,15 @@
       es.addEventListener("hello", (e) => {
         const d = JSON.parse(e.data);
         connId = d.conn;
+        epoch = d.epoch;
         linesTotal = (d.lines || []).length;
-        if (!d.enabled) {
-          setConn("disabled", "已停用");
-        } else {
-          setConn("online", "已连接");
+        enabled = !!d.enabled;
+        if (!enabled) {
+          // 恢复读取时本屏仍停用：显示待机，不渲染、不回报
+          standby("本屏已被场控停用（待机中）");
+          return;
         }
+        setConn("online", "已连接");
         if (d.index >= 0 && d.lines[d.index] !== undefined) {
           renderLine(d.index, d.lines[d.index]);
         } else {
@@ -118,26 +129,32 @@
 
       es.addEventListener("line", (e) => {
         const d = JSON.parse(e.data);
+        if (d.epoch !== undefined) epoch = d.epoch;
         linesTotal = Math.max(linesTotal, d.index + 1);
+        if (!enabled) return;  // 停用态下只待机，停用期间的字幕一律跳过
         renderLine(d.index, d.text);
       });
 
       es.addEventListener("lines", (e) => {
         const d = JSON.parse(e.data);
+        if (d.epoch !== undefined) epoch = d.epoch;
         linesTotal = d.total;
+        if (!enabled) return;
         renderEmpty("台词已更新，等待场控开始…");
       });
 
-      es.addEventListener("disabled", () => {
-        setConn("disabled", "已停用");
-        renderEmpty("本屏已被场控停用");
-        statusEl.innerHTML = "已停用，等待场控重新启用<span class=\"badge warn\">单屏模式</span>";
+      es.addEventListener("disabled", (e) => {
+        const d = JSON.parse(e.data);
+        if (d.epoch !== undefined) epoch = d.epoch;
+        enabled = false;
+        standby("本屏已被场控停用");
       });
 
       es.onerror = () => {
         setConn("offline", "连接中断，自动重连中…");
         statusEl.innerHTML = "连接中断，浏览器自动重连中<span class=\"badge warn\">掉线</span>";
         connId = null;  // 重连前作废本地连接 id，旧回报自然不会被接受
+        epoch = null;
       };
     }
 
